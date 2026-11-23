@@ -152,6 +152,18 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await read()).toHaveLength(1);
     await db.delete(issues).where(eq(issues.id, deleted.id));
     expect(await read()).toHaveLength(1);
+    // The AFTER DELETE trigger already stripped the key; assert that contract
+    // explicitly so the tolerance below is exercised, not shadowed by it.
+    const [stripped] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+    expect(Object.keys(stripped?.metadata?._issuePrivacySources ?? {})).not.toContain(deleted.id);
+    // A key with no live row (never existed, or a corrupt write seeded through
+    // session_replication_role) must not block the workspace: surface 1.
+    const neverExisted = randomUUID();
+    await retain(neverExisted);
+    expect(await read()).toHaveLength(1);
+    // Surface 2: the record-access inventory tolerates the same orphan key.
+    await expect(assertExecutionWorkspaceRecordAccess(db,
+      { type: "board", source: "local_implicit", userId: "local-board" }, companyId, workspaceId)).resolves.toBeUndefined();
     // Live but unreadable for this actor: the privacy invariant still denies.
     const [foreignReadable] = await db.insert(issues).values({ companyId, title: "Foreign readable", visibility: "private", privacyRootIssueId: sourceId }).returning();
     await db.insert(issueAccessGrants).values({ issueId: sourceId, subjectType: "user", subjectId: userId, source: "explicit" });
