@@ -136,14 +136,18 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
-  it.each(["missing", "malformed", "uppercase", "foreign"])("denies a %s retained source without throwing a UUID parse error", async kind => {
+  it.each(["missing", "malformed", "uppercase", "foreign"] as const)("tolerates a %s retained source without throwing a UUID parse error", async kind => {
     const id = kind === "malformed" ? "not-a-uuid" : kind === "uppercase" ? sourceId.toUpperCase() : randomUUID();
     if (kind === "foreign") {
       const [foreign] = await db.insert(companies).values({ name: "Foreign", issuePrefix: "OTHER" }).returning();
       await db.insert(issues).values({ id, companyId: foreign.id, title: "Foreign source" });
     }
     await retain(id);
-    expect(await read()).toHaveLength(0);
+    // No live row in this company resolves the key: deleted/foreign history is
+    // tolerated, not denied (PRO-1063a). The workspace stays readable.
+    expect(await read()).toHaveLength(1);
+    await expect(assertExecutionWorkspaceRecordAccess(db,
+      { type: "board", source: "local_implicit", userId: "local-board" }, companyId, workspaceId)).resolves.toBeUndefined();
   });
 
   it("tolerates deleted-source keys and still denies live unreadable sources", async () => {
