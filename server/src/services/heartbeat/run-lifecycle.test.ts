@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issues, subscribeDatabaseWork } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import { publishLiveEvent } from "../live-events.js";
@@ -15,6 +15,7 @@ import { createHeartbeatLifecycle, decorateHeartbeatRunRuntimeStatus, persistHea
 import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE,
   STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
+import { listUndispatchedQueuedRuns } from "../queued-run-dispatch-liveness.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 
@@ -329,6 +330,58 @@ describe.skipIf(!support.supported)("heartbeat lifecycle database wiring", () =>
       expect(result.run?.status).toBe("failed");
       expect(settled).toHaveBeenCalledOnce();
     } finally { unsubscribe(); }
+  });
+
+  describe("instance-wide run cap", () => {
+    async function heldQueuedRunOfAnotherCompany() {
+      const [company] = await db.insert(companies).values({ name: "Waiting company", issuePrefix: "WC" }).returning();
+      const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Waiting agent" }).returning();
+      const [queued] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "queued",
+        invocationSource: "automation", createdAt: new Date(Date.now() - 20 * 60_000) }).returning();
+      return queued!;
+    }
+    function watchQueuedRunDispatch() {
+      const hints: string[] = [];
+      const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, eventHints) => {
+        if (event === "settled") hints.push(...(eventHints ?? ["(unscoped)"]));
+      });
+      return { hints, unsubscribe };
+    }
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it("wakes the queued-run dispatch for the whole instance when a run leaves running under the cap", async () => {
+      vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS_GLOBAL", "1");
+      const { run } = await fixture({ runtimeMode: "legacy" });
+      const queued = await heldQueuedRunOfAnotherCompany();
+      expect(await listUndispatchedQueuedRuns(db)).toEqual([]);
+      const { hints, unsubscribe } = watchQueuedRunDispatch();
+      try {
+        const result = await createHeartbeatLifecycle(db, callbacks(db)).setRunStatusIfRunning(run.id, "failed", { finishedAt: new Date() });
+        expect(result.updated).toBe(true);
+        expect(hints).toContain("*");
+      } finally { unsubscribe(); }
+      expect((await listUndispatchedQueuedRuns(db)).map(row => row.runId)).toEqual([queued.id]);
+    });
+
+    it("keeps the dispatch wake scoped as before when the cap is off", async () => {
+      vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS_GLOBAL", "");
+      const { run } = await fixture({ runtimeMode: "legacy" });
+      const { hints, unsubscribe } = watchQueuedRunDispatch();
+      try {
+        await createHeartbeatLifecycle(db, callbacks(db)).setRunStatusIfRunning(run.id, "failed", { finishedAt: new Date() });
+        expect(hints).not.toContain("*");
+      } finally { unsubscribe(); }
+    });
+
+    it("does not wake the instance for an unchanged running status", async () => {
+      vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS_GLOBAL", "1");
+      const { run } = await fixture();
+      const { hints, unsubscribe } = watchQueuedRunDispatch();
+      try {
+        await createHeartbeatLifecycle(db, callbacks(db)).setRunStatus(run.id, "running");
+        expect(hints).not.toContain("*");
+      } finally { unsubscribe(); }
+    });
   });
 
   it.each(["claimed", "cancelled"] as const)("settles a %s wake without reviving a revoked request", async (status) => {

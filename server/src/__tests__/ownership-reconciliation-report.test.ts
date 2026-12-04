@@ -1143,6 +1143,19 @@ describe("report-only ownership reconciliation", () => {
       expect((await listUndispatchedQueuedRuns(db, { globalCap: 2 })).map(run => run.runId)).toEqual([waiting!.id]);
     });
 
+    it("counts only running runs toward the cap, as admission does, not a scheduled retry", async () => {
+      await otherAgentRunning(1);
+      const otherCompany = randomUUID(), otherAgent = randomUUID();
+      await db.insert(companies).values({ id: otherCompany, name: "Retrying", issuePrefix: `R${otherCompany.slice(0, 4)}` });
+      await db.insert(agents).values({ id: otherAgent, companyId: otherCompany, name: "Retrying", role: "engineer", adapterType: "codex_local" });
+      await db.insert(heartbeatRuns).values({ companyId: otherCompany, agentId: otherAgent, status: "scheduled_retry",
+        invocationSource: "automation", scheduledRetryAt: new Date(Date.now() + 60_000) });
+      const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+        invocationSource: "automation", createdAt: minutesAgo(20) }).returning();
+      expect((await listUndispatchedQueuedRuns(db, { globalCap: 2 })).map(run => run.runId)).toEqual([waiting!.id]);
+      expect(await listUndispatchedQueuedRuns(db, { globalCap: 1 })).toEqual([]);
+    });
+
     it("lists the same runs as before when the cap is off", async () => {
       await otherAgentRunning(2);
       const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",

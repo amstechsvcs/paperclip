@@ -37,11 +37,13 @@ company scope here.
   set, and it returns numbers and a build revision only: no SQL, names, IDs or
   hostnames. It persists nothing and changes nothing.
 - **The instance-wide run cap** (`PAPERCLIP_MAX_CONCURRENT_RUNS_GLOBAL`) counts
-  live heartbeat runs of every company, because it protects the memory of the
+  running heartbeat runs of every company, because it protects the memory of the
   one host they all run on and that load cannot be split by company. It reads
   only a count, is off unless the variable is set, persists nothing, and can
   only make a run wait in its queue: it never cancels a run, changes agent
-  configuration, or exposes another company's data.
+  configuration, or exposes another company's data. While it is on, a run
+  leaving `running` wakes the queued-run dispatch for the whole instance, since
+  the freed slot may belong to any company's waiting run.
 
 ## Requirements
 
