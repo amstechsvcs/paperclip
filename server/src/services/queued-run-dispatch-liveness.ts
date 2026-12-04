@@ -53,9 +53,10 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       notInArray(agents.status, NOT_READY_AGENT_STATUSES),
       after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.at}::timestamptz, ${after.runId}::uuid)` : undefined,
       sql`coalesce(${liveRuns.count}, 0) < ${maxConcurrentRunsSql()}`,
-      // Instance-wide with no company filter: the cap protects one host.
+      // Instance-wide with no company filter: the cap protects one host. Only
+      // `running` counts, the same set admission (run-slot-admission) checks.
       globalCap === null ? undefined
-        : sql`(select count(*) from ${heartbeatRuns} global_live where global_live.status in ('running', 'scheduled_retry')) < ${globalCap}`,
+        : sql`(select count(*) from ${heartbeatRuns} global_live where global_live.status = 'running') < ${globalCap}`,
       sql`not exists (select 1 from ${heartbeatRuns} task_live
         where task_live.company_id = ${heartbeatRuns.companyId}
           and task_live.context_snapshot->>'issueId' = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')

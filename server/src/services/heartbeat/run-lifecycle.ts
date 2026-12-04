@@ -3,7 +3,8 @@ import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
-import { notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
+import { readGlobalMaxConcurrentRuns } from "./global-run-cap.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../../modules/run-dispatch/index.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -1130,6 +1131,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined } : undefined);
       if (previous) await notifyChatRunMilestones(tx, { companyId: previous.companyId, runId: previous.id,
         issueId: previous.nativeIssueId ?? previous.issueId ?? readNonEmptyString(parseObject(previous.contextSnapshot).issueId) ?? undefined });
+      // Under the instance-wide run cap, a run leaving `running` frees a slot that a
+      // queued run of any company may be waiting for. The dispatch re-drive does not
+      // track runs the cap withholds, so wake it for the whole instance.
+      if (previous?.status === "running" && status !== "running" && readGlobalMaxConcurrentRuns() !== null)
+        await notifyQueuedRunDispatch(tx);
       // A running run may hold a shared workspace that parked retries wait for.
       if (previous?.status === "running" && isHeartbeatRunTerminalStatus(status))
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
