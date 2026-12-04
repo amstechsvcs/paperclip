@@ -2,6 +2,7 @@ import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
+import { GLOBAL_MAX_CONCURRENT_RUNS_ENV, readGlobalMaxConcurrentRuns } from "./services/heartbeat/global-run-cap.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
@@ -329,6 +330,9 @@ async function startServerWithDatabaseTeardown(
 ): Promise<StartedServer> {
   setStartupRecoveryPhase("starting");
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));
+  const globalRunCap = readGlobalMaxConcurrentRuns();
+  logger.info({ globalMaxConcurrentRuns: globalRunCap },
+    `Instance-wide run cap (${GLOBAL_MAX_CONCURRENT_RUNS_ENV}): ${globalRunCap ?? "desativado"}`);
 
   // Tracing must be active (or have failed and logged) before the first DB
   // connection or the HTTP server exists — see instrumentation.ts.

@@ -194,6 +194,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { readGlobalMaxConcurrentRuns } from "./global-run-cap.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -645,6 +646,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           eq(heartbeatRuns.status, "running"),
         ),
       );
+    return Number(count ?? 0);
+  }
+
+  /** Live runs of the whole instance, with no company or agent filter: the
+   * instance cap protects one host, so every company on it shares the slots.
+   * Not enforce — admission still decides inside the claim. */
+  async function countRunningRunsGlobal() {
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.status, "running"));
     return Number(count ?? 0);
   }
 
@@ -2617,7 +2629,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       const policy = parseHeartbeatPolicy(agent);
       const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      // The instance cap limits claims per pass too, so a full instance stops
+      // trying claims admission would refuse anyway (churn without effect).
+      const globalCap = readGlobalMaxConcurrentRuns();
+      const globalRunning = globalCap === null ? 0 : await countRunningRunsGlobal();
+      const availableSlots = globalCap === null
+        ? Math.max(0, policy.maxConcurrentRuns - runningCount)
+        : Math.max(0, Math.min(policy.maxConcurrentRuns - runningCount, globalCap - globalRunning));
       if (availableSlots <= 0) return [];
 
       const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);

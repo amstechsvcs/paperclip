@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import {
   activityLog,
   agentWakeupRequests,
@@ -1120,6 +1120,51 @@ describe("report-only ownership reconciliation", () => {
     walk((row as unknown as { "QUERY PLAN": Array<{ Plan: PlanNode }> })["QUERY PLAN"][0]!.Plan, false);
     expect(aggregates).toHaveLength(1);
     expect(subPlanAggregates).toEqual([]);
+  });
+
+  describe("instance-wide run cap", () => {
+    async function otherAgentRunning(count: number) {
+      for (let index = 0; index < count; index++) {
+        const otherCompany = randomUUID(), otherAgent = randomUUID();
+        await db.insert(companies).values({ id: otherCompany, name: `Busy ${index}`, issuePrefix: `B${otherCompany.slice(0, 4)}` });
+        await db.insert(agents).values({ id: otherAgent, companyId: otherCompany, name: `Busy ${index}`, role: "engineer", adapterType: "codex_local" });
+        await db.insert(heartbeatRuns).values({ companyId: otherCompany, agentId: otherAgent, status: "running", invocationSource: "automation" });
+      }
+    }
+
+    it("withholds a queued run while other agents fill the instance, and lists it again once a slot frees", async () => {
+      await otherAgentRunning(2);
+      const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+        invocationSource: "automation", createdAt: minutesAgo(20) }).returning();
+      expect(await listUndispatchedQueuedRuns(db, { globalCap: 2 })).toEqual([]);
+      const [finished] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.status, "running"), ne(heartbeatRuns.companyId, companyId))).limit(1);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, finished!.id));
+      expect((await listUndispatchedQueuedRuns(db, { globalCap: 2 })).map(run => run.runId)).toEqual([waiting!.id]);
+    });
+
+    it("lists the same runs as before when the cap is off", async () => {
+      await otherAgentRunning(2);
+      const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+        invocationSource: "automation", createdAt: minutesAgo(20) }).returning();
+      expect((await listUndispatchedQueuedRuns(db, { globalCap: null })).map(run => run.runId)).toEqual([waiting!.id]);
+      const off = undispatchedQueuedRunPageQuery(db, undefined, null, null, 500, null).toSQL();
+      const unchanged = undispatchedQueuedRunPageQuery(db, undefined, null, null, 500).toSQL();
+      expect(off.sql).toBe(unchanged.sql);
+      expect(off.sql).not.toContain("global_live");
+      expect(off.params).toEqual(unchanged.params);
+    });
+
+    it("reads the cap from PAPERCLIP_MAX_CONCURRENT_RUNS_GLOBAL when the caller passes none", async () => {
+      await otherAgentRunning(2);
+      await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+        invocationSource: "automation", createdAt: minutesAgo(20) });
+      vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS_GLOBAL", "2");
+      try {
+        expect(await listUndispatchedQueuedRuns(db)).toEqual([]);
+      } finally { vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_RUNS_GLOBAL", ""); }
+      expect(await listUndispatchedQueuedRuns(db)).toHaveLength(1);
+    });
   });
 
   it("uses the agent's single-run limit for a runner provider that runs one turn at a time", async () => {
