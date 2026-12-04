@@ -1,6 +1,7 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
+import { readGlobalMaxConcurrentRuns } from "./heartbeat/global-run-cap.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
@@ -22,9 +23,11 @@ export type UndispatchedQueuedRun = {
 export type UndispatchedQueuedRunCursor = { at: string; runId: string };
 type PageCursor = UndispatchedQueuedRunCursor;
 
-/** One page of undispatched queued runs. Live runs are counted once per agent. */
+/** One page of undispatched queued runs. Live runs are counted once per agent.
+ * With a `globalCap`, a run is also withheld while the whole instance runs that
+ * many live runs, so the re-drive does not keep re-dispatching what the cap holds. */
 export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number) {
+  after: PageCursor | null, limit: number, globalCap: number | null = null) {
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
     .where(and(inArray(heartbeatRuns.status, ["running", "scheduled_retry"]),
@@ -50,6 +53,9 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
       notInArray(agents.status, NOT_READY_AGENT_STATUSES),
       after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.at}::timestamptz, ${after.runId}::uuid)` : undefined,
       sql`coalesce(${liveRuns.count}, 0) < ${maxConcurrentRunsSql()}`,
+      // Instance-wide with no company filter: the cap protects one host.
+      globalCap === null ? undefined
+        : sql`(select count(*) from ${heartbeatRuns} global_live where global_live.status in ('running', 'scheduled_retry')) < ${globalCap}`,
       sql`not exists (select 1 from ${heartbeatRuns} task_live
         where task_live.company_id = ${heartbeatRuns.companyId}
           and task_live.context_snapshot->>'issueId' = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')
@@ -60,15 +66,16 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
 }
 
 async function listUndispatchedQueuedRunPage(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number): Promise<Array<UndispatchedQueuedRun & { cursorAt: string }>> {
-  return undispatchedQueuedRunPageQuery(db, companyId, createdAfter, after, limit);
+  after: PageCursor | null, limit: number, globalCap: number | null): Promise<Array<UndispatchedQueuedRun & { cursorAt: string }>> {
+  return undispatchedQueuedRunPageQuery(db, companyId, createdAfter, after, limit, globalCap);
 }
 
 /** Every undispatched queued run, read page by page with no cap; one
  * company's runs when `companyId` is given. `createdAfter` is the worktree
- * execution cutoff: dispatch never starts a run created before it. */
+ * execution cutoff: dispatch never starts a run created before it. Runs the
+ * instance-wide cap holds back are not listed unless `globalCap` overrides it. */
 export async function listUndispatchedQueuedRuns(db: Db,
-  options: { companyId?: string; createdAfter?: Date | null; pageSize?: number } = {}):
+  options: { companyId?: string; createdAfter?: Date | null; pageSize?: number; globalCap?: number | null } = {}):
   Promise<UndispatchedQueuedRun[]> {
   return (await readUndispatchedQueuedRuns(db, options)).runs;
 }
@@ -76,15 +83,16 @@ export async function listUndispatchedQueuedRuns(db: Db,
 /** Reads from `after` until the set ends or `maxRuns` rows were read. `next`
  * is where a later read continues, or null when the set was read to its end. */
 export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: string; createdAfter?: Date | null;
-  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number } = {}):
+  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number; globalCap?: number | null } = {}):
   Promise<{ runs: UndispatchedQueuedRun[]; next: UndispatchedQueuedRunCursor | null }> {
   const pageSize = options.pageSize ?? UNDISPATCHED_PAGE_SIZE;
   const maxRuns = options.maxRuns ?? Number.POSITIVE_INFINITY;
+  const globalCap = options.globalCap === undefined ? readGlobalMaxConcurrentRuns() : options.globalCap;
   const runs: UndispatchedQueuedRun[] = [];
   let after: PageCursor | null = options.after ?? null;
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
-    const page = await listUndispatchedQueuedRunPage(db, options.companyId, options.createdAfter, after, want);
+    const page = await listUndispatchedQueuedRunPage(db, options.companyId, options.createdAfter, after, want, globalCap);
     runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;
