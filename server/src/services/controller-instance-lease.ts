@@ -10,8 +10,11 @@ import { setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admi
 
 export const CONTROLLER_LEASE_TTL_MS = 90_000;
 export const CONTROLLER_LEASE_RENEW_MS = 30_000;
+/** Name of the environment variable that widens the self-fence window and, when it holds a valid
+ * value, enables the direct renewal probe before this boot exits (see `readControllerLeaseSelfFenceMs`). */
+export const CONTROLLER_LEASE_SELF_FENCE_MS_ENV = "PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS";
 /** Renewal attempts start failing from their own start; this boot stops after this long while holding work. */
-export const CONTROLLER_LEASE_SELF_FENCE_MS = 60_000;
+export const DEFAULT_CONTROLLER_LEASE_SELF_FENCE_MS = 60_000;
 /** A prover fences a boot only this long after the boot's last sign of life. */
 export const CONTROLLER_LEASE_FENCE_GRACE_MS = 30_000;
 /** A stamp counts as held work for a full lease, so a slow ownership write commits before the lease can lapse. */
@@ -63,6 +66,38 @@ export function controllerInstanceLeaseEnabled(env: NodeJS.ProcessEnv = process.
 function exitOnLostLease(reason: "fenced" | "lease_lost") {
   logger.fatal({ reason }, "controller instance lease lost while holding work; stopping so a newer server can recover it");
   process.exit(1);
+}
+
+type RuntimeEnv = Record<string, string | undefined>;
+
+const warnedRawSelfFenceValues = new Set<string>();
+
+/** Shared parsing for the self-fence window. Returns `null` when unset, empty, or not a positive
+ * integer; an invalid value logs one warning per distinct raw value so a per-claim read does not
+ * flood the log. */
+function parseControllerLeaseSelfFenceMs(env: RuntimeEnv): number | null {
+  const raw = env[CONTROLLER_LEASE_SELF_FENCE_MS_ENV]?.trim();
+  if (!raw) return null;
+  if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+    if (!warnedRawSelfFenceValues.has(raw)) {
+      warnedRawSelfFenceValues.add(raw);
+      logger.warn({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: raw },
+        `${CONTROLLER_LEASE_SELF_FENCE_MS_ENV} is not a positive integer; ignoring it (self-fence stays at ${DEFAULT_CONTROLLER_LEASE_SELF_FENCE_MS} ms)`);
+    }
+    return null;
+  }
+  return Number(raw);
+}
+
+/** The self-fence window in force. Unset, empty, or invalid keeps the current 60 s default. */
+export function readControllerLeaseSelfFenceMs(env: RuntimeEnv = process.env as RuntimeEnv): number {
+  return parseControllerLeaseSelfFenceMs(env) ?? DEFAULT_CONTROLLER_LEASE_SELF_FENCE_MS;
+}
+
+/** The direct renewal probe before an exit runs only when a valid window override is configured;
+ * without the environment variable the boot behaves exactly as before, without the probe. */
+export function controllerLeaseSelfFenceProbeEnabled(env: RuntimeEnv = process.env as RuntimeEnv): boolean {
+  return parseControllerLeaseSelfFenceMs(env) !== null;
 }
 
 /** In-progress records stamped with this boot id: the process-owned kinds of the ownership registry. */
@@ -227,7 +262,35 @@ export async function tickControllerInstanceLease(): Promise<void> {
   setControllerLeaseQuiesce(true);
   if (result === "fenced") { current.stopped = true; current.onLost("fenced"); return; }
   current.failingSince ??= attemptStartedAt;
-  if (current.now() - current.failingSince >= CONTROLLER_LEASE_SELF_FENCE_MS && (current.active || stampedRecently)) {
+  if (current.now() - current.failingSince >= readControllerLeaseSelfFenceMs() && (current.active || stampedRecently)) {
+    // With PAPERCLIP_CONTROLLER_LEASE_SELF_FENCE_MS set, one direct probe on this boot's own
+    // lease connection separates a slow database from a lost lease before the boot exits.
+    // Renewing with `stampedRecently = false` answers the only question that matters here:
+    // has a newer boot fenced this one? A responded lease (held or idle) means the exit would
+    // abandon work the database still owns; the failing streak resets and dispatch resumes.
+    if (controllerLeaseSelfFenceProbeEnabled()) {
+      const probeStartedAt = current.now();
+      let probed: RenewResult | "timeout";
+      try { probed = await withTimeout(current.renew(false), RENEW_TIMEOUT_MS); } catch {
+        probed = "timeout";
+      }
+      const probeResult = probed === "fenced" ? "fenced" : probed === "timeout" ? "timeout" : "responded";
+      logger.warn({
+        event: "lease_self_fence_probe",
+        result: probeResult,
+        durationMs: Math.round(current.now() - probeStartedAt),
+        failingForMs: Math.round(current.now() - current.failingSince),
+        active: current.active,
+        stampedRecently,
+        selfFenceMs: readControllerLeaseSelfFenceMs(),
+      }, `controller instance lease self-fence probe: ${probeResult}`);
+      if (probeResult === "fenced") { current.stopped = true; current.onLost("fenced"); return; }
+      if (probeResult === "responded") {
+        current.failingSince = null;
+        setControllerLeaseQuiesce(false);
+        return;
+      }
+    }
     current.stopped = true;
     current.onLost("lease_lost");
   }
