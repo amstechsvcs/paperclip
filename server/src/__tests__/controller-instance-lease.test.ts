@@ -3,9 +3,12 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { logger } from "../middleware/logger.js";
 import {
-  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
-  resetControllerInstanceLeaseForTests, stopControllerInstanceLease, tickControllerInstanceLease,
+  CONTROLLER_LEASE_SELF_FENCE_MS_ENV, RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled,
+  controllerLeaseSelfFenceProbeEnabled, proveControllerInstance, readControllerLeaseSelfFenceMs,
+  registerControllerInstanceDb, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests,
+  stopControllerInstanceLease, tickControllerInstanceLease,
 } from "../services/controller-instance-lease.js";
 import { currentControllerBootId, currentControllerProcessStamp, currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -515,6 +518,166 @@ suite("controller instance lease: a replaced container's records are provable", 
     }
     expect(passes).toEqual([1, 0]);
     expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)))[0]).toMatchObject({ status: "pending_cleanup" });
+  });
+
+  it("reads the self-fence window from the environment, and warns once per invalid value", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      expect(readControllerLeaseSelfFenceMs({})).toBe(60_000);
+      expect(readControllerLeaseSelfFenceMs({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: "180000" })).toBe(180_000);
+      expect(readControllerLeaseSelfFenceMs({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: " 180000 " })).toBe(180_000);
+      expect(readControllerLeaseSelfFenceMs({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: "30000" })).toBe(30_000);
+      expect(warn).not.toHaveBeenCalled();
+      for (const invalid of ["abc", "0", "-5", ""]) {
+        expect(readControllerLeaseSelfFenceMs({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: invalid })).toBe(60_000);
+        expect(readControllerLeaseSelfFenceMs({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: invalid })).toBe(60_000);
+      }
+      expect(warn).toHaveBeenCalledTimes(3); // "abc", "0", "-5": once per distinct invalid value
+      expect(warn.mock.calls.every(([payload]) =>
+        (payload as Record<string, unknown>)[CONTROLLER_LEASE_SELF_FENCE_MS_ENV] !== undefined)).toBe(true);
+      expect(controllerLeaseSelfFenceProbeEnabled({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: "180000" })).toBe(true);
+      expect(controllerLeaseSelfFenceProbeEnabled({})).toBe(false);
+      expect(controllerLeaseSelfFenceProbeEnabled({ [CONTROLLER_LEASE_SELF_FENCE_MS_ENV]: "0" })).toBe(false);
+    } finally { warn.mockRestore(); }
+  });
+
+  it("without the environment variable, fences at 60 s exactly like before and never probes", async () => {
+    let now = 0;
+    let probeCalls = 0;
+    const renew = vi.fn(async (stampedRecently: boolean) => {
+      if (!stampedRecently) probeCalls += 1;
+      throw new Error("down");
+    });
+    const { lost } = await startHere({ now: () => now, renew }, false);
+    currentControllerProcessStamp();
+    for (now = 0; now <= 70_000 && !lost.mock.calls.length; now += 5_000) await tickControllerInstanceLease();
+    expect(lost).toHaveBeenCalledTimes(1);
+    expect(lost).toHaveBeenCalledWith("lease_lost");
+    expect(now).toBeGreaterThanOrEqual(60_000);
+    expect(now).toBeLessThanOrEqual(70_000);
+    // No direct probe statement: every renew call was a scheduled renewal, never the
+    // `renew(false)` probe argument from the new path (an extra statement past the window).
+    expect(probeCalls).toBe(0);
+    expect(renew.mock.calls.length).toBeLessThanOrEqual(14); // only the scheduled renewals
+  });
+
+  it("does not exit when 10 consecutive renewals time out and the probe finds the database responding", async () => {
+    let now = 10_000;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      vi.stubEnv(CONTROLLER_LEASE_SELF_FENCE_MS_ENV, "180000");
+      let probeCalls = 0;
+      const renew = vi.fn(async (stampedRecently: boolean) => {
+        if (!stampedRecently) { probeCalls += 1; return "holding" as const; }
+        return new Promise<never>(() => {});
+      });
+      const { lost } = await startHere({ now: () => now, renew }, false);
+      currentControllerProcessStamp();
+      // Incident grid: each failing renewal burns its 10 s timeout and the worker retries 5 s
+      // later, so attempt N starts 15 s after attempt N - 1; the window opens 180 s after the
+      // first attempt's start, where the probe runs and answers "holding".
+      for (let attempt = 1; attempt <= 13; attempt += 1) {
+        const startedAt = now;
+        const pending = tickControllerInstanceLease();
+        now = startedAt + 10_000;
+        await vi.advanceTimersByTimeAsync(10_000);
+        now = startedAt;
+        await pending;
+        if (attempt < 13) {
+          expect(readTaskDrain(new Date())).not.toBeNull(); // quiesced while the outcome is open
+          now = startedAt + 15_000;
+        }
+      }
+      expect(lost).not.toHaveBeenCalled();
+      expect(probeCalls).toBe(1);
+      expect(readTaskDrain(new Date())).toBeNull(); // dispatch resumed
+      const probe = warn.mock.calls.filter(([payload]) => (payload as { event?: string }).event === "lease_self_fence_probe");
+      expect(probe).toHaveLength(1);
+      expect(probe[0]![0]).toMatchObject({ event: "lease_self_fence_probe", result: "responded", active: true, selfFenceMs: 180_000 });
+    } finally { warn.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers(); }
+  });
+
+  it("exits at once when the probe itself is fenced", async () => {
+    vi.stubEnv(CONTROLLER_LEASE_SELF_FENCE_MS_ENV, "180000");
+    try {
+      let now = 0;
+      const renew = vi.fn(async (stampedRecently: boolean) => stampedRecently ? Promise.reject(new Error("down")) : "fenced" as const);
+      const { lost } = await startHere({ now: () => now, renew }, false);
+      currentControllerProcessStamp();
+      for (now = 0; now <= 200_000 && !lost.mock.calls.length; now += 5_000) await tickControllerInstanceLease();
+      expect(lost).toHaveBeenCalledTimes(1);
+      expect(lost).toHaveBeenCalledWith("fenced");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("exits when the probe itself times out", async () => {
+    vi.stubEnv(CONTROLLER_LEASE_SELF_FENCE_MS_ENV, "180000");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      let now = 10_000;
+      const renew = vi.fn(() => new Promise<never>(() => {}));
+      const { lost } = await startHere({ now: () => now, renew }, false);
+      currentControllerProcessStamp();
+      // Same grid; on the attempt whose window has opened, the second advance fires the
+      // probe's own 10 s timeout after the renewal's timeout already fired on the first.
+      while (!lost.mock.calls.length && now <= 220_000) {
+        const startedAt = now;
+        const pending = tickControllerInstanceLease();
+        now = startedAt + 10_000;
+        await vi.advanceTimersByTimeAsync(10_000);
+        now = startedAt + 20_000;
+        await vi.advanceTimersByTimeAsync(10_000);
+        await pending;
+        now = startedAt + 25_000;
+      }
+      expect(lost).toHaveBeenCalledTimes(1);
+      expect(lost).toHaveBeenCalledWith("lease_lost");
+      const probe = warn.mock.calls.filter(([payload]) => (payload as { event?: string }).event === "lease_self_fence_probe");
+      expect(probe).toHaveLength(1);
+      expect(probe[0]![0]).toMatchObject({ event: "lease_self_fence_probe", result: "timeout" });
+    } finally { warn.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers(); }
+  });
+
+  it("does not exit when the probe finds the lease idle: no newer boot holds the fence", async () => {
+    vi.stubEnv(CONTROLLER_LEASE_SELF_FENCE_MS_ENV, "180000");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      let now = 0;
+      const renew = vi.fn(async (stampedRecently: boolean) => stampedRecently ? Promise.reject(new Error("down")) : "idle" as const);
+      const { lost } = await startHere({ now: () => now, renew }, false);
+      currentControllerProcessStamp();
+      for (now = 0; now <= 200_000 && !lost.mock.calls.length; now += 5_000) await tickControllerInstanceLease();
+      expect(lost).not.toHaveBeenCalled();
+      const probe = warn.mock.calls.filter(([payload]) => (payload as { event?: string }).event === "lease_self_fence_probe");
+      expect(probe.length).toBeGreaterThanOrEqual(1);
+      expect(probe[0]![0]).toMatchObject({ event: "lease_self_fence_probe", result: "responded" });
+    } finally { warn.mockRestore(); vi.unstubAllEnvs(); }
+  });
+
+  it("without the environment variable, invalid values fall back to 60 s and never crash the boot", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      let now = 0;
+      const { lost } = await startHere({ now: () => now, renew: async () => { throw new Error("down"); } }, false);
+      currentControllerProcessStamp();
+      for (const invalid of ["abc", "0", "-5", ""]) {
+        vi.stubEnv(CONTROLLER_LEASE_SELF_FENCE_MS_ENV, invalid);
+        expect(readControllerLeaseSelfFenceMs()).toBe(60_000);
+        expect(controllerLeaseSelfFenceProbeEnabled()).toBe(false);
+        vi.unstubAllEnvs();
+      }
+      // The invalid values never raised and never enabled the probe: the boot still fences at 60 s.
+      for (now = 0; now <= 70_000 && !lost.mock.calls.length; now += 5_000) await tickControllerInstanceLease();
+      expect(lost).toHaveBeenCalledWith("lease_lost");
+      expect(now).toBeLessThanOrEqual(70_000);
+      // Any warning here is the once-per-value env warning (asserted in the reading test above);
+      // the boot itself must not crash on the invalid values.
+      const envWarns = warn.mock.calls.filter(([payload]) =>
+        typeof payload === "object" && payload !== null && CONTROLLER_LEASE_SELF_FENCE_MS_ENV in (payload as object));
+      expect(envWarns.every(([payload]) => ["abc", "0", "-5"].includes(String((payload as Record<string, unknown>)[CONTROLLER_LEASE_SELF_FENCE_MS_ENV])))).toBe(true);
+    } finally { warn.mockRestore(); vi.unstubAllEnvs(); }
   });
 
   it("stops at once when a newer boot fenced it", async () => {
